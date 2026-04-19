@@ -1,0 +1,450 @@
+/*
+ * ============================================================
+ *  MAZE SOLVER WITH PID CONTROL — Arduino Uno
+ * ============================================================
+ *  Hardware:
+ *    Motor Driver : L298N  (ENA/ENB jumpers ON → PWM via analogWrite)
+ *    IR Sensors   : Left(D2), Center(D3), Right(D4)
+ *    Ultrasonic   : TRIG(D5), ECHO(D6)
+ *    MPU-6050     : SDA(A4), SCL(A5)
+ *
+ *  Motor control pins (L298N):
+ *    IN1(D7)  IN2(D8)  → Left  motors  (OUT1/OUT2)
+ *    IN3(D13) IN4(A0)  → Right motors  (OUT3/OUT4)
+ *
+ *  *** IMPORTANT — PWM SPEED CONTROL ***
+ *  ENA and ENB jumpers must be REMOVED and wired to PWM pins
+ *  for PID speed output to work:
+ *    ENA → Arduino D9  (PWM)
+ *    ENB → Arduino D10 (PWM)
+ *  If you leave jumpers ON, motors run at full speed only and
+ *  PID correction cannot be applied.
+ *
+ *  PID Controllers used:
+ *    1. Straight-Drive PID  — keeps heading stable using gyro yaw
+ *    2. Turn PID            — rotates to exact target heading
+ *    3. Wall-Follow PID     — balances left/right IR for centering
+ *
+ *  Algorithm: Left-Hand Rule with PID-corrected motion
+ * ============================================================
+ */
+
+#include <Wire.h>
+
+// ── Pin Definitions ──────────────────────────────────────────
+// Motor direction
+#define IN1  7
+#define IN2  8
+#define IN3  13
+#define IN4  A0
+
+// Motor speed (PWM) — remove ENA/ENB jumpers and wire here
+#define ENA  9    // Left  motor enable (PWM)
+#define ENB  10   // Right motor enable (PWM)
+
+// IR sensors (LOW = wall/line detected)
+#define IR_LEFT   2
+#define IR_CENTER 3
+#define IR_RIGHT  4
+
+// Ultrasonic HC-SR04
+#define TRIG_PIN 5
+#define ECHO_PIN 6
+
+// ── Tunable Constants ─────────────────────────────────────────
+#define BASE_SPEED      160   // PWM 0-255 cruising speed
+#define MAX_SPEED       220   // PWM ceiling
+#define MIN_SPEED        60   // PWM floor (prevent stall)
+#define SAFE_DIST        15   // cm — ultrasonic stop threshold
+#define LOOP_DELAY       10   // ms between main-loop ticks
+
+// MPU-6050 I²C address
+#define MPU6050_ADDR 0x68
+
+// ── PID Gains ─────────────────────────────────────────────────
+// 1. Straight-Drive PID (gyro yaw error → left/right speed trim)
+float SD_KP = 2.8;
+float SD_KI = 0.04;
+float SD_KD = 1.6;
+
+// 2. Turn PID (yaw error → spin speed)
+float TN_KP = 3.5;
+float TN_KI = 0.02;
+float TN_KD = 2.0;
+
+// 3. Wall-Follow PID (IR difference → lateral correction)
+//    Error = irLeft_value - irRight_value  (analog-style: use
+//    digital readings mapped: wall=1.0, open=0.0)
+float WF_KP = 40.0;
+float WF_KI = 0.5;
+float WF_KD = 20.0;
+
+// ── PID State Structures ──────────────────────────────────────
+struct PID {
+  float kp, ki, kd;
+  float integral;
+  float prevError;
+  unsigned long lastTime;
+
+  void init(float p, float i, float d) {
+    kp = p; ki = i; kd = d;
+    integral = 0; prevError = 0;
+    lastTime = micros();
+  }
+
+  void reset() {
+    integral = 0; prevError = 0;
+    lastTime = micros();
+  }
+
+  // Returns correction output given current error
+  float compute(float error) {
+    unsigned long now = micros();
+    float dt = (now - lastTime) / 1e6;
+    if (dt <= 0.0) dt = 0.001;
+    lastTime = now;
+
+    integral  += error * dt;
+    // Anti-windup clamp
+    integral   = constrain(integral, -200.0, 200.0);
+
+    float derivative = (error - prevError) / dt;
+    prevError  = error;
+
+    return kp * error + ki * integral + kd * derivative;
+  }
+};
+
+PID pidStraight;    // keeps heading while driving forward
+PID pidTurn;        // controls turn-to-angle
+PID pidWall;        // centres robot between walls using IR
+
+// ── MPU-6050 globals ──────────────────────────────────────────
+float gyroZ_offset  = 0.0;
+float yaw           = 0.0;
+float targetYaw     = 0.0;        // desired heading
+unsigned long lastGyroTime = 0;
+
+// ── Function Prototypes ───────────────────────────────────────
+void  initMPU6050();
+void  calibrateGyro(int samples = 300);
+float readGyroZ();
+void  updateYaw();
+float yawError(float target, float current);
+float getUltrasonicCm();
+
+void  setMotors(int leftPWM, int rightPWM);
+void  stopMotors();
+void  moveForwardPID();
+void  turnToHeading(float heading, unsigned long timeoutMs = 3000);
+void  turnLeft90();
+void  turnRight90();
+void  turnAround180();
+
+// ============================================================
+//  SETUP
+// ============================================================
+void setup() {
+  Serial.begin(9600);
+
+  // Motor direction pins
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+
+  // Motor speed pins (PWM)
+  pinMode(ENA, OUTPUT); pinMode(ENB, OUTPUT);
+  stopMotors();
+
+  // IR sensors
+  pinMode(IR_LEFT,   INPUT);
+  pinMode(IR_CENTER, INPUT);
+  pinMode(IR_RIGHT,  INPUT);
+
+  // Ultrasonic
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  // MPU-6050
+  Wire.begin();
+  initMPU6050();
+  delay(200);
+  calibrateGyro(300);
+  lastGyroTime = micros();
+
+  // Initialise PID controllers
+  pidStraight.init(SD_KP, SD_KI, SD_KD);
+  pidTurn.init(TN_KP,     TN_KI, TN_KD);
+  pidWall.init(WF_KP,     WF_KI, WF_KD);
+
+  targetYaw = 0.0;   // face forward as reference heading
+  Serial.println("Maze Solver PID Ready.");
+  delay(1000);
+}
+
+// ============================================================
+//  MAIN LOOP  —  Left-Hand Rule with PID motion
+// ============================================================
+void loop() {
+  updateYaw();
+
+  bool irL = (digitalRead(IR_LEFT)   == LOW);  // true = wall
+  bool irC = (digitalRead(IR_CENTER) == LOW);
+  bool irR = (digitalRead(IR_RIGHT)  == LOW);
+  float dist = getUltrasonicCm();
+
+  Serial.print("L:"); Serial.print(irL);
+  Serial.print(" C:"); Serial.print(irC);
+  Serial.print(" R:"); Serial.print(irR);
+  Serial.print(" US:"); Serial.print(dist, 1);
+  Serial.print(" Yaw:"); Serial.println(yaw, 1);
+
+  // ── Obstacle directly ahead ──────────────────────────────
+  if (dist < SAFE_DIST || irC) {
+    stopMotors();
+    delay(80);
+
+    if (!irL) {
+      turnLeft90();
+    } else if (!irR) {
+      turnRight90();
+    } else {
+      turnAround180();
+    }
+    return;
+  }
+
+  // ── Left-Hand Rule decision ──────────────────────────────
+  if (!irL) {
+    // Left open → turn left then go
+    turnLeft90();
+    delay(80);
+    moveForwardPID();
+  } else {
+    // Left is walled → drive forward with PID correction
+    moveForwardPID();
+  }
+
+  delay(LOOP_DELAY);
+}
+
+// ============================================================
+//  PID FORWARD DRIVE
+//  Combines:
+//    • Straight-Drive PID  (gyro yaw keeps heading)
+//    • Wall-Follow PID     (IR sensors centre in corridor)
+// ============================================================
+void moveForwardPID() {
+  updateYaw();
+
+  // --- 1. Gyro straight-drive correction ---
+  float headingError = yawError(targetYaw, yaw);
+  float straightCorr = pidStraight.compute(headingError);
+
+  // --- 2. Wall-follow correction (IR-based centering) ---
+  // Map digital IR readings to float: wall=1.0 open=0.0
+  float irLval = (digitalRead(IR_LEFT)  == LOW) ? 1.0 : 0.0;
+  float irRval = (digitalRead(IR_RIGHT) == LOW) ? 1.0 : 0.0;
+  // positive error → left wall closer → steer right
+  float wallError  = irLval - irRval;
+  float wallCorr   = pidWall.compute(wallError);
+
+  // --- 3. Combine corrections ---
+  // straightCorr: positive = drifted right → speed up left, slow right
+  // wallCorr    : positive = too close left → speed up right, slow left
+  float totalCorr = straightCorr + wallCorr;
+
+  int leftPWM  = BASE_SPEED + (int)totalCorr;
+  int rightPWM = BASE_SPEED - (int)totalCorr;
+
+  leftPWM  = constrain(leftPWM,  MIN_SPEED, MAX_SPEED);
+  rightPWM = constrain(rightPWM, MIN_SPEED, MAX_SPEED);
+
+  setMotors(leftPWM, rightPWM);
+}
+
+// ============================================================
+//  TURN TO ABSOLUTE HEADING  (Turn PID)
+// ============================================================
+void turnToHeading(float heading, unsigned long timeoutMs) {
+  pidTurn.reset();
+  unsigned long t0 = millis();
+
+  while (millis() - t0 < timeoutMs) {
+    updateYaw();
+
+    float error = yawError(heading, yaw);
+
+    // Settled? (within ±2°)
+    if (fabs(error) < 2.0) {
+      stopMotors();
+      break;
+    }
+
+    float output = pidTurn.compute(error);
+    output = constrain(output, -MAX_SPEED, MAX_SPEED);
+
+    int spinSpeed = (int)fabs(output);
+    spinSpeed = max(spinSpeed, MIN_SPEED);
+
+    if (output > 0) {
+      // Turn left (CCW) to reduce positive error
+      analogWrite(ENA, spinSpeed);
+      analogWrite(ENB, spinSpeed);
+      digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);  // Left  backward
+      digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);   // Right forward
+    } else {
+      // Turn right (CW)
+      analogWrite(ENA, spinSpeed);
+      analogWrite(ENB, spinSpeed);
+      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);   // Left  forward
+      digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);  // Right backward
+    }
+
+    delay(5);
+  }
+
+  stopMotors();
+  delay(150);  // mechanical settle
+
+  // Update PID reference and reset straight-drive integrator
+  targetYaw = heading;
+  pidStraight.reset();
+  pidWall.reset();
+}
+
+void turnLeft90() {
+  float newHeading = targetYaw + 90.0;
+  if (newHeading >  180.0) newHeading -= 360.0;
+  turnToHeading(newHeading);
+}
+
+void turnRight90() {
+  float newHeading = targetYaw - 90.0;
+  if (newHeading < -180.0) newHeading += 360.0;
+  turnToHeading(newHeading);
+}
+
+void turnAround180() {
+  float newHeading = targetYaw + 180.0;
+  if (newHeading >  180.0) newHeading -= 360.0;
+  turnToHeading(newHeading);
+}
+
+// ============================================================
+//  MOTOR HELPERS
+// ============================================================
+
+/*
+ *  setMotors — drives both motors at requested PWM speeds.
+ *  Positive value = forward, negative = backward.
+ */
+void setMotors(int leftPWM, int rightPWM) {
+  // Left motor
+  if (leftPWM >= 0) {
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  } else {
+    digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+    leftPWM = -leftPWM;
+  }
+
+  // Right motor
+  if (rightPWM >= 0) {
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+  } else {
+    digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+    rightPWM = -rightPWM;
+  }
+
+  analogWrite(ENA, constrain(leftPWM,  0, 255));
+  analogWrite(ENB, constrain(rightPWM, 0, 255));
+}
+
+void stopMotors() {
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
+
+// ============================================================
+//  ULTRASONIC SENSOR
+// ============================================================
+float getUltrasonicCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long dur = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (dur == 0) return 999.0;
+  return dur * 0.0343 / 2.0;
+}
+
+// ============================================================
+//  MPU-6050 — INIT, CALIBRATE, READ, INTEGRATE
+// ============================================================
+void initMPU6050() {
+  // Wake up
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x6B); Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  // Gyro: ±250 °/s → sensitivity 131 LSB/(°/s)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x1B); Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  // DLPF: ~44 Hz bandwidth (reduces high-freq noise)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x1A); Wire.write(0x03);
+  Wire.endTransmission(true);
+
+  Serial.println("MPU-6050 OK");
+}
+
+void calibrateGyro(int samples) {
+  Serial.print("Calibrating ("); Serial.print(samples); Serial.println(" samples)…");
+  double sum = 0.0;
+  for (int i = 0; i < samples; i++) {
+    sum += readGyroZ();
+    delay(4);
+  }
+  gyroZ_offset = (float)(sum / samples);
+  Serial.print("Offset Z = "); Serial.println(gyroZ_offset, 5);
+}
+
+float readGyroZ() {
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x47);              // GYRO_ZOUT_H
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU6050_ADDR, 2, true);
+  int16_t raw = (Wire.read() << 8) | Wire.read();
+  return raw / 131.0;            // °/s
+}
+
+void updateYaw() {
+  unsigned long now = micros();
+  float dt = (now - lastGyroTime) / 1e6;
+  lastGyroTime = now;
+
+  float rate = readGyroZ() - gyroZ_offset;
+  if (fabs(rate) > 0.5) {        // dead-band: ignore noise
+    yaw += rate * dt;
+  }
+
+  // Normalise to [-180, 180]
+  while (yaw >  180.0) yaw -= 360.0;
+  while (yaw < -180.0) yaw += 360.0;
+}
+
+/*
+ *  yawError — returns shortest angular difference
+ *  target - current, wrapped to [-180, 180]
+ */
+float yawError(float target, float current) {
+  float e = target - current;
+  while (e >  180.0) e -= 360.0;
+  while (e < -180.0) e += 360.0;
+  return e;
+}
